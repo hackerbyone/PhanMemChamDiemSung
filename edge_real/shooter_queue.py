@@ -84,18 +84,20 @@ class ShooterQueue:
         toolbar = ttk.Frame(panel)
         toolbar.pack(fill='x', pady=(0, 2))
         self.button(toolbar, 'Nạp danh sách CSV', self.queue_import_csv).pack(fill='x')
+        if hasattr(self, 'batch_open'):
+            self.button(toolbar, 'Nạp chuỗi ảnh của bệ', self.batch_open).pack(fill='x', pady=(3, 0))
         self.queue_count = tk.StringVar(value='Chưa nạp danh sách')
         ttk.Label(panel, textvariable=self.queue_count, anchor='w', wraplength=290, justify='left').pack(fill='x', pady=(2, 4))
         table_frame = ttk.Frame(panel)
         table_frame.pack(fill='x', pady=(0, 4))
-        cols = [('no', 'STT', 34), ('code', 'Mã', 58), ('name', 'Họ tên', 112),
-                ('unit', 'Đơn vị', 90), ('state', 'Trạng thái', 78)]
+        cols = [('no', 'STT', 32), ('code', 'Mã', 46), ('name', 'Họ tên', 96),
+                ('unit', 'Đơn vị', 90), ('state', 'Trạng thái', 78), ('score', 'Điểm', 44)]
         self.queue_table = ttk.Treeview(
             table_frame,
             columns=[v[0] for v in cols],
-            displaycolumns=('no', 'code', 'name', 'state', 'unit'),
+            displaycolumns=('no', 'code', 'name', 'score', 'state', 'unit'),
             show='headings',
-            height=4,
+            height=6,
             selectmode='browse',
         )
         for key, label, width in cols:
@@ -103,6 +105,7 @@ class ShooterQueue:
             self.queue_table.column(key, width=width, minwidth=30 if key == 'no' else 48, stretch=False)
         self.queue_table.tag_configure('active', background='#FFF1A8', foreground='#1F2937')
         self.queue_table.tag_configure('scored', background='#E5F7E9', foreground='#22563A')
+        self.queue_table.tag_configure('lane', background='#E8EEF9', foreground='#1E3A8A')
         vscroll = ttk.Scrollbar(table_frame, orient='vertical', command=self.queue_table.yview)
         hscroll = ttk.Scrollbar(table_frame, orient='horizontal', command=self.queue_table.xview)
         self.queue_table.configure(yscrollcommand=vscroll.set, xscrollcommand=hscroll.set)
@@ -145,6 +148,11 @@ class ShooterQueue:
             atomic_json(self.queue_path, self.queue_state)
 
     def queue_update_header(self):
+        review = getattr(self, 'lane_review_title', None)
+        title = review() if review else None
+        if title:  # đang xem lại loạt đã chấm
+            self.queue_header.set(title)
+            return
         vars_dict = getattr(self, 'vars', {})
         code = vars_dict['shooter_code'].get().strip() if 'shooter_code' in vars_dict else ''
         name = vars_dict['shooter'].get().strip() if 'shooter' in vars_dict else ''
@@ -153,6 +161,7 @@ class ShooterQueue:
             and getattr(self, 'result', None) is None
             and getattr(self, 'config', None) is not None
             and hasattr(self, 'summary')
+            and getattr(self, 'view_mode', 'current') == 'current'
         )
         if not code and not name:
             self.queue_header.set('CHƯA CHỌN NGƯỜI BẮN')
@@ -179,7 +188,14 @@ class ShooterQueue:
         self._updating_queue_ui = True
         try:
             self.queue_table.delete(*self.queue_table.get_children())
+            lane_entries = getattr(self, 'lane_entries', None)
+            if lane_entries is not None:
+                # Dòng đầu: xem cả bệ (không chọn người bắn nào).
+                self.queue_table.insert('', 'end', iid='lane', tags=('lane',),
+                    values=('★', '', f'TOÀN BỆ {self.station_lane}', '', f'{len(lane_entries)} loạt', ''))
             if not self.queue_state:
+                if lane_entries is not None:
+                    self.lane_sync_selection()
                 self.queue_count.set('Chưa nạp danh sách')
                 self.queue_update_header()
                 return
@@ -195,9 +211,12 @@ class ShooterQueue:
                 done = person['code'] in scored
                 label = ('▶ Đã chấm' if done else '▶ Tới lượt') if is_active else ('Đã chấm' if done else 'Chờ')
                 tags = ('active',) if is_active else (('scored',) if done else ())
+                score = self.lane_score_text(person['code']) if lane_entries is not None else ''
                 self.queue_table.insert('', 'end', iid=str(index),
-                    values=(index + 1, person['code'], person['name'], person['unit'], label), tags=tags)
-            if has_active:
+                    values=(index + 1, person['code'], person['name'], person['unit'], label, score), tags=tags)
+            if lane_entries is not None:
+                self.lane_sync_selection()
+            elif has_active:
                 self.queue_table.selection_set(str(active))
                 self.queue_table.focus(str(active))
                 self.queue_table.see(str(active))
@@ -264,15 +283,37 @@ class ShooterQueue:
         selected = self.queue_table.selection()
         if len(selected) != 1:
             return
+        if hasattr(self, 'lane_selection_target') and self.lane_selection_target() == selected[0]:
+            return  # dòng đã khớp với ảnh đang xem
+        if selected[0] == 'lane':
+            self.guard(lambda: self.set_view('lane'))
+            return
         idx = int(selected[0])
         if not 0 <= idx < len(self.queue_state['people']):
             return
         person = self.queue_state['people'][idx]
+        # Người đã chấm: chỉ XEM LẠI loạt của họ, không chuyển thành người tới lượt / không sửa được.
+        if self.queue_is_review(idx):
+            self.guard(lambda: self.lane_view_for_person(person['code']))
+            return
         current = tuple(self.vars[k].get().strip() for k in ('shooter_code', 'shooter', 'unit'))
         if idx == self.queue_state['active'] and current == (person['code'], person['name'], person['unit']):
             self.queue_update_header()
+            if hasattr(self, 'set_view'):
+                self.guard(lambda: self.set_view('current'))
             return
         self.guard(lambda: self.queue_switch(idx))
+
+    def queue_is_review(self, idx):
+        """True khi nhấp vào người đã chấm (và người đó không có loạt đang chụp dở) → chỉ xem lại."""
+        if not hasattr(self, 'lane_view_for_person'):
+            return False
+        person = self.queue_state['people'][idx]
+        if person['code'] not in self.queue_state['completed']:
+            return False
+        shooting_now = (getattr(self, 'before_image', None) is not None and idx == self.queue_state['active']
+                        and self.vars['shooter_code'].get().strip() == person['code'])
+        return not shooting_now
 
     def queue_switch(self, index):
         if not self.queue_state:
@@ -288,6 +329,8 @@ class ShooterQueue:
         self.queue_apply_identity()
         self.queue_refresh()
         self.notebook.select(0)
+        if hasattr(self, 'set_view'):
+            self.set_view('current', force=True)
         self.status.set('Đã chuyển người bắn. Kiểm tra bệ/loạt trước khi chụp TRƯỚC.')
         return True
 
@@ -295,7 +338,10 @@ class ShooterQueue:
         if not self.queue_state:
             raise ValueError('Nạp danh sách CSV trước khi chọn lượt')
         selected = self.queue_table.selection()
-        index = int(selected[0]) if len(selected) == 1 else self.queue_state['active']
+        index = int(selected[0]) if len(selected) == 1 and selected[0] != 'lane' else self.queue_state['active']
+        if self.queue_is_review(index):  # nhấp đúp người đã chấm: xem lại cách người đó bắn (chỉ xem)
+            self.lane_view_for_person(self.queue_state['people'][index]['code'])
+            return
         self.queue_switch(index)
 
     def queue_next(self):

@@ -22,20 +22,24 @@ from score_map import attach_map
 from picker import Picker
 from management import Management
 from shooter_queue import ShooterQueue
+from lane_view import LaneView,shots_text
+from batch_import import BatchDialog,IMAGE_TYPES
+from announce import Announcer
 from image_viewer import Inspection,ImagePreview
 import shutil
 from rectify import rectify
 from original_view import OriginalView
 ROOT=Path(__file__).resolve().parents[1]
 
-class App(ShooterQueue,Management,tk.Tk):
+class App(Announcer,LaneView,ShooterQueue,Management,tk.Tk):
     def __init__(self):
         super().__init__();self.title('Chấm điểm bia — Tự động v2 / CPU');self.geometry(f'1280x{min(900,self.winfo_screenheight()-90)}');self.minsize(1050,680)
         self.template_path=ROOT/'assets/Biaso4.png';self.template=read_image(self.template_path);self.config_path=ROOT/'target_config.json';self.config=None;self.default_config=None
         self.before_image=None;self.after_image=None;self.result=None;self.busy=False;self.cap=None;self.frame=None
         self.detector=None;self.pairs=None;self.round_id=None;self.meta=None;self.saved=False;self.messages=queue.Queue();self.store=Store(ROOT/'data')
+        self.lane_init()
         self.expected_revision=None;self.inspector=None;self.recovery_offered=False;self.before_preview=[];self.zoom_windows={}
-        self.vars={};self.identity_entries=[];self.photos=[];self.before_original=None;self.after_original=None;self.original_buttons={}
+        self.vars={};self.identity_entries=[];self.form_entries={};self.photos=[];self.before_original=None;self.after_original=None;self.original_buttons={}
         style=ttk.Style();style.configure('Title.TLabel',font=('Segoe UI',17,'bold'));style.configure('TButton',padding=6)
         style.configure('PanelTitle.TLabel',font=('Segoe UI',9,'bold'));style.configure('Compact.TButton',padding=(8,2))
         top_bar=ttk.Frame(self);top_bar.pack(fill='x',padx=16,pady=(12,3))
@@ -60,16 +64,20 @@ class App(ShooterQueue,Management,tk.Tk):
         self.bind('<MouseWheel>',_scroll_sidebar)
         form=ttk.LabelFrame(controls,text='Người bắn & loạt bắn',padding=6);form.pack(fill='x',pady=(4,6))
         queue_holder=ttk.Frame(form);queue_holder.grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,4))
-        for row,(key,label,default) in enumerate([('shooter_code','Mã',''),('shooter','Họ tên',''),('unit','Đơn vị',''),('lane','Bệ bắn','1'),('series','Loạt','1'),('expected','Số phát',''),('shooting_date','Ngày bắn',datetime.now(LOCAL_TZ).date().isoformat()),('notes','Ghi chú','')],1):
+        for row,(key,label,default) in enumerate([('shooter_code','Mã',''),('shooter','Họ tên',''),('unit','Đơn vị',''),('lane','Bệ bắn',str(self.station_lane)),('series','Loạt','1'),('expected','Số phát',''),('shooting_date','Ngày bắn',datetime.now(LOCAL_TZ).date().isoformat()),('notes','Ghi chú','')],1):
             ttk.Label(form,text=label).grid(row=row,column=0,sticky='w',pady=2,padx=(0,6));v=tk.StringVar(value=default);self.vars[key]=v
-            entry=ttk.Entry(form,textvariable=v,width=19);entry.grid(row=row,column=1,sticky='ew',pady=2);self.identity_entries.append(entry)
+            entry=ttk.Entry(form,textvariable=v,width=19);entry.grid(row=row,column=1,sticky='ew',pady=2);self.form_entries[key]=entry
+            if key=='lane':entry.configure(state='readonly')  # bệ cố định theo máy (tab Thiết lập)
+            else:self.identity_entries.append(entry)
         form.columnconfigure(1,weight=1)
         self.build_queue_panel(queue_holder)
         actions=ttk.LabelFrame(controls,text='Điều khiển',padding=6);actions.pack(fill='x')
         for name,cmd in [('Mở / đóng camera',self.camera),('1. Chụp TRƯỚC',lambda:self.capture('before')),('2. Chụp SAU & tính điểm',lambda:self.capture('after')),('Mở ảnh trước',lambda:self.load('before')),('Mở ảnh sau & tính điểm',lambda:self.load('after')),('Tính lại / thử lại',self.run_analysis),('Loạt tiếp theo',self.reset),('Người tiếp theo',self.queue_next_or_reset),('Thử hai ảnh mẫu',self.demo)]:
             self.button(actions,name,cmd).pack(fill='x',pady=1)
         main=ttk.Frame(main_tab);main.grid(row=0,column=1,sticky='nsew');main.columnconfigure(0,weight=1);main.rowconfigure(1,weight=1)
-        hint_lbl=ttk.Label(main,text='Đỏ: lỗ cũ • Xanh: lỗ mới • Bấm ảnh để phóng to (chỉ xem; chỉnh sửa kết quả tại giao diện web)',wraplength=760)
+        self.hint=tk.StringVar(value='Đỏ: lỗ cũ • Xanh: lỗ mới • Bấm ảnh để phóng to (chỉ xem; chỉnh sửa kết quả tại giao diện web)')
+        self.pane_titles={}
+        hint_lbl=ttk.Label(main,textvariable=self.hint,wraplength=760)
         hint_lbl.grid(row=0,column=0,sticky='ew',pady=(4,4))
         hint_lbl.bind('<Configure>',lambda e,w=hint_lbl:w.configure(wraplength=max(320,e.width-8)))
         panels=ttk.Frame(main);panels.grid(row=1,column=0,sticky='nsew');panels.rowconfigure(0,weight=1);self.views=[]
@@ -77,18 +85,22 @@ class App(ShooterQueue,Management,tk.Tk):
             panels.columnconfigure(i,weight=1,uniform='images')
             p=ttk.Frame(panels,relief='groove',borderwidth=1,padding=4,width=300,height=350);p.grid(row=0,column=i,sticky='nsew',padx=3);p.pack_propagate(False)
             hdr=ttk.Frame(p);hdr.pack(fill='x',pady=(0,3))
-            ttk.Label(hdr,text=label,style='PanelTitle.TLabel').pack(side='left',padx=(2,4))
+            self.pane_titles[kind]=tk.StringVar(value=label)
+            ttk.Label(hdr,textvariable=self.pane_titles[kind],style='PanelTitle.TLabel').pack(side='left',padx=(2,4))
             btn=ttk.Button(hdr,text='Xem ảnh gốc',style='Compact.TButton',state='disabled',command=lambda k=kind:self.guard(lambda:self.show_original(k)))
             btn.pack(side='right');self.original_buttons[kind]=btn
             v=ttk.Label(p,text='Chưa có ảnh',anchor='center',cursor='hand2');v.pack(fill='both',expand=True);self.views.append(v)
-            v.bind('<Button-1>',lambda e,k=kind:self.guard(lambda:self.open_image(k)))
+            v.bind('<Button-1>',lambda e,k=kind:self.guard(lambda:self.pane_clicked(k)))
             v.bind('<Configure>',lambda e,w=v:self.resize_preview(w))
-        bottom=ttk.Frame(main);bottom.grid(row=2,column=0,sticky='ew',pady=(6,2));bottom.columnconfigure(0,weight=1)
+        self.shots_build_strip(main).grid(row=2,column=0,sticky='ew',pady=(6,0));self.shots_box.grid_remove()
+        self.lane_build_gallery(main).grid(row=3,column=0,sticky='ew',pady=(6,0))
+        bottom=ttk.Frame(main);bottom.grid(row=4,column=0,sticky='ew',pady=(6,2));bottom.columnconfigure(0,weight=1)
         self.summary=tk.StringVar(value='Đang nạp bản đồ điểm…')
         summary_lbl=ttk.Label(bottom,textvariable=self.summary,font=('Segoe UI',11,'bold'),wraplength=650)
         summary_lbl.grid(row=0,column=0,sticky='ew',padx=(4,8))
         summary_lbl.bind('<Configure>',lambda e,w=summary_lbl:w.configure(wraplength=max(240,e.width-12)))
-        self.button(bottom,'Mở kết quả trên Server',lambda:webbrowser.open(self.url.get().rstrip('/')+'/real')).grid(row=0,column=1,sticky='e')
+        self.announce_init(bottom);self.announce_button.grid(row=0,column=1,sticky='e',padx=(0,8))
+        self.button(bottom,'Mở kết quả trên Server',lambda:webbrowser.open(self.url.get().rstrip('/')+'/real')).grid(row=0,column=2,sticky='e')
         self.build_inspection_table(main)
         self.url=tk.StringVar(value='http://127.0.0.1:8000');self.password=tk.StringVar();self.auto_sync=tk.BooleanVar(value=True)
         self.vars['camera']=tk.StringVar(value='0');self.vars['confidence']=tk.StringVar(value='.25');self.vars['radius']=tk.StringVar(value='12')
@@ -97,12 +109,19 @@ class App(ShooterQueue,Management,tk.Tk):
             ttk.Label(settings,text=label).grid(row=row,column=0,sticky='w',padx=8,pady=5);ttk.Entry(settings,textvariable=var,width=40,show='*' if row==4 else '').grid(row=row,column=1,sticky='w',padx=8)
         ttk.Checkbutton(settings,text='Tự gửi kết quả sau khi lưu (cần mật khẩu; mất mạng sẽ giữ hàng đợi)',variable=self.auto_sync).grid(row=5,columnspan=2,sticky='w',padx=8,pady=5)
         self.button(settings,'Gửi lại các loạt đang chờ',self.sync).grid(row=6,column=1,sticky='w',pady=6)
+        station=ttk.LabelFrame(advanced,text='Bệ bắn của máy này');station.pack(fill='x',padx=8,pady=8)
+        self.station_var=tk.StringVar(value=str(self.station_lane))
+        ttk.Label(station,text='Số bệ (cố định cho máy)').grid(row=0,column=0,sticky='w',padx=8,pady=5);ttk.Entry(station,textvariable=self.station_var,width=8).grid(row=0,column=1,sticky='w',padx=8)
+        self.button(station,'Lưu bệ của máy',self.lane_save_station).grid(row=0,column=2,sticky='w',padx=8)
+        ttk.Label(station,text='Mọi loạt chụp trên máy này được ghi vào bệ này. Tab Loạt bắn hiển thị toàn bộ các loạt của bệ trong ngày bắn.').grid(row=1,column=0,columnspan=3,sticky='w',padx=8,pady=(0,6))
         tools=ttk.LabelFrame(advanced,text='Chỉ dùng khi cần kiểm tra hoặc sửa');tools.pack(fill='x',padx=8,pady=8)
         for row,(name,cmd) in enumerate([('Nạp lại bản đồ điểm',self.rebuild_template),('Căn chỉnh thủ công khi tự động thất bại',self.manual),('Xem hai ảnh chồng với mẫu',self.inspect),('Xác nhận đã kiểm tra kết quả',self.review),('Mở giao diện kiểm tra trên Web',lambda:webbrowser.open(self.url.get().rstrip('/')+'/real'))]):self.button(tools,name,cmd).grid(row=row,column=0,sticky='w',padx=8,pady=3)
         ttk.Label(tools,text='Chỉnh sửa, di chuyển, đổi màu hoặc xóa lỗ và bảng kiểm tra từng lỗ thực hiện tại giao diện web (/real).\nLỗ trúng chồng hoàn toàn không thể đếm chắc chắn từ hai ảnh.',wraplength=460).grid(row=0,column=1,rowspan=5,padx=15)
         self.status=tk.StringVar(value='Đang nạp bản đồ điểm…');ttk.Label(self,textvariable=self.status,wraplength=1100).pack(fill='x',padx=16,pady=(0,10))
         self.build_management()
         self.queue_restore()
+        self.lane_changed();self.vars['series'].set(str(self.lane_next_series()))
+        self.vars['shooting_date'].trace_add('write',lambda *_:self.after_idle(self.shooting_date_changed))
         self.after(100,self.poll);self.protocol('WM_DELETE_WINDOW',self.close)
         self.task(lambda:load_or_extract(ROOT/'assets/Biaso4.png',self.config_path),self.geometry_done,'Đang nạp bản đồ điểm…')
     def build_inspection_table(self,parent):
@@ -116,6 +135,21 @@ class App(ShooterQueue,Management,tk.Tk):
         self.tree.bind('<Escape>',lambda e:self.tree.selection_remove(*self.tree.selection()))
         self.tree.bind('<<TreeviewSelect>>',lambda e:self.selection_changed())
         self.tree.bind('<Double-1>',lambda e:self.guard(self.open_inspection))
+    def batch_open(self):
+        """Chọn nhiều ảnh liên tiếp của bệ rồi mở hộp thoại ghép ảnh với người bắn trong danh sách."""
+        if not self.default_config:raise ValueError('Bản đồ điểm chưa nạp xong')
+        if not self.queue_state:raise ValueError('Nạp danh sách CSV người bắn trước, rồi mới nạp chuỗi ảnh')
+        if self.before_image is not None and not self.reset():return
+        paths=filedialog.askopenfilenames(title='Chọn các ảnh liên tiếp của bệ (ảnh đầu bệ, sau loạt 1, sau loạt 2…)',filetypes=[('Ảnh',' '.join('*'+t for t in IMAGE_TYPES))])
+        if not paths:return
+        window=getattr(self,'batch_window',None)
+        if window is not None and window.winfo_exists():window.destroy()
+        self.batch_window=BatchDialog(self,paths)
+    def shooting_date_changed(self):
+        if self.before_image is not None or getattr(self,'_updating_queue_ui',False):return
+        try:date.fromisoformat(self.vars['shooting_date'].get().strip())
+        except ValueError:return
+        self.lane_changed();self.vars['series'].set(str(self.lane_next_series()))
     def button(self,parent,label,func):return ttk.Button(parent,text=label,command=lambda:self.guard(func))
     def guard(self,func):
         if self.busy:return
@@ -142,7 +176,7 @@ class App(ShooterQueue,Management,tk.Tk):
         except queue.Empty:pass
         self.after(100,self.poll)
     def geometry_done(self,c):
-        self.config=c;self.default_config=copy.deepcopy(c);self.summary.set('Chọn người bắn rồi chụp hoặc mở ảnh trước.');self.queue_update_header()
+        self.config=c;self.default_config=copy.deepcopy(c);self.summary.set('Chọn người bắn rồi chụp hoặc mở ảnh trước.');self.queue_update_header();self.render_view()
         self.status.set('Sẵn sàng. Đã nạp bản đồ điểm Score.png.')
         if not self.recovery_offered:self.recovery_offered=True;self.after(150,lambda:self.guard(self.offer_recovery))
     def rebuild_template(self):
@@ -156,11 +190,11 @@ class App(ShooterQueue,Management,tk.Tk):
             if cap.isOpened():self.cap=cap;break
             cap.release()
         if not self.cap:raise ValueError('Không mở được USB camera. Thử chỉ số khác tại Thiết lập; đóng ứng dụng đang dùng camera.')
-        self.tick()
+        self.set_view('current');self.tick()
     def tick(self):
         if not self.cap:return
         ok,frame=self.cap.read();self.frame=frame if ok else None
-        if ok and self.before_image is None:self.show(self.views[0],frame)
+        if ok and self.before_image is None and self.view_mode=='current':self.show(self.views[0],frame)
         self.after(100,self.tick)
     def read_meta(self):
         m={k:self.vars[k].get().strip() for k in ['shooter_code','shooter','unit','lane','series']}
@@ -173,6 +207,7 @@ class App(ShooterQueue,Management,tk.Tk):
         m['notes']=self.vars['notes'].get().strip()
         return m
     def check_can_set(self,kind):
+        if getattr(self,'view_mode','current').startswith('round:'):raise ValueError('Đang xem lại loạt đã chấm (chỉ xem). Bấm "TOÀN BỆ" hoặc người đang tới lượt để tiếp tục chụp.')
         if not self.config:raise ValueError('Bản đồ điểm chưa nạp xong')
         if self.saved:raise ValueError('Loạt đã lưu; bấm Loạt tiếp theo hoặc Người tiếp theo để chụp tiếp. Muốn sửa, dùng tab Thiết lập.')
         if kind=='before':
@@ -190,7 +225,8 @@ class App(ShooterQueue,Management,tk.Tk):
             self.meta['after_acquired_at']=utc();self.meta['capture_sources']['after']=source;self.after_image=im.copy()
         self.meta.pop(kind+'_rectification',None)
         if extra:self.meta.update(extra)
-        self.store.capture(self.round_id,kind,im,self.meta);self.show(self.views[0 if kind=='before' else 1],im);self.pairs=None
+        self.store.capture(self.round_id,kind,im,self.meta);self.set_view('current');self.show(self.views[0 if kind=='before' else 1],im);self.pairs=None
+        self.lane_build_cards()
         if kind=='after':self.run_analysis()
         else:
             self.summary.set('Đã lưu ảnh trước. Kết thúc loạt thì chụp ảnh sau.');self.status.set('Ảnh trước đã được lưu ngay trên máy.')
@@ -236,6 +272,9 @@ class App(ShooterQueue,Management,tk.Tk):
         """Thông tin nắn ảnh nếu ảnh hiện tại đã được nắn về khung ảnh mẫu, ngược lại None."""
         info=(self.meta or {}).get(kind+'_rectification') or (self.result or {}).get(kind+'_rectification')
         im=getattr(self,kind+'_image')
+        return self.prealigned_info(info,im)
+    def prealigned_info(self,info,im):
+        """Thông tin nắn ảnh nếu ảnh đã được nắn về đúng khung ảnh mẫu (để bỏ qua căn chỉnh lại), ngược lại None."""
         if info and info.get('homography') and im is not None and im.shape[:2]==self.template.shape[:2]:return info
         return None
     def original_file(self,kind):
@@ -246,9 +285,12 @@ class App(ShooterQueue,Management,tk.Tk):
     def has_original(self,kind):
         return getattr(self,kind+'_original') is not None or self.original_file(kind) is not None
     def refresh_original_buttons(self):
+        viewing_saved=getattr(self,'view_mode','current')!='current'  # đang xem toàn bệ / loạt đã lưu khác
         for kind,btn in getattr(self,'original_buttons',{}).items():
-            btn.configure(state='normal' if self.has_original(kind) else 'disabled')
+            available=self.lane_original_file(kind) is not None if viewing_saved else self.has_original(kind)
+            btn.configure(state='normal' if available else 'disabled')
     def show_original(self,kind='before'):
+        if getattr(self,'view_mode','current')!='current':return self.lane_show_original(kind)
         name='trước' if kind=='before' else 'sau'
         im=getattr(self,kind+'_original');info=(self.meta or {}).get(kind+'_rectification') or (self.result or {}).get(kind+'_rectification')
         if im is None and self.original_file(kind):im=read_image(self.original_file(kind))
@@ -269,26 +311,33 @@ class App(ShooterQueue,Management,tk.Tk):
         conf=float(self.vars['confidence'].get());radius=float(self.vars['radius'].get())
         if not 0<conf<1 or not 0<radius<=100:raise ValueError('Ngưỡng YOLO phải trong (0,1), khoảng ghép trong (0,100]')
         prealigned=(self.rectification('before'),self.rectification('after'))
-        def work():
-            if self.detector is None:self.detector=Detector(ROOT/'assets/best.pt')
-            r=analyze(self.before_image,self.after_image,self.template,self.config,self.detector,conf,radius,self.pairs,prealigned)
-            r['model_sha256']=sha(ROOT/'assets/best.pt');count=sum(x['selected'] for x in r['detections'])
-            if self.meta.get('expected_shots') is not None and count!=self.meta['expected_shots']:r['warnings'].append('Số lỗ mới khác số phát dự kiến')
-            if self.meta.get('demo'):r['warnings'].append('Ảnh trước là mẫu tham chiếu, không phải ảnh đầu loạt thực tế');r['status']='DEMO'
-            elif r['warnings']:r['status']='NEEDS_REVIEW'
-            return r
-        self.task(work,self.analysis_done,'Đang căn chỉnh hai ảnh, nhận diện YOLO và tính điểm trên mẫu…')
+        before,after,config,meta,pairs=self.before_image,self.after_image,self.config,self.meta,self.pairs
+        self.task(lambda:self.analysis_work(before,after,config,meta,prealigned,pairs,conf,radius),self.analysis_done,'Đang căn chỉnh hai ảnh, nhận diện YOLO và tính điểm trên mẫu…')
+    def analysis_work(self,before,after,config,meta,prealigned=(None,None),pairs=None,conf=.25,radius=12):
+        """Căn chỉnh + YOLO + tính điểm một cặp ảnh (chạy ở luồng nền; dùng chung cho mở tay và nạp chuỗi ảnh)."""
+        if self.detector is None:self.detector=Detector(ROOT/'assets/best.pt')
+        r=analyze(before,after,self.template,config,self.detector,conf,radius,pairs,prealigned)
+        r['model_sha256']=sha(ROOT/'assets/best.pt');count=sum(x['selected'] for x in r['detections'])
+        if meta.get('expected_shots') is not None and count!=meta['expected_shots']:r['warnings'].append('Số lỗ mới khác số phát dự kiến')
+        if meta.get('demo'):r['warnings'].append('Ảnh trước là mẫu tham chiếu, không phải ảnh đầu loạt thực tế');r['status']='DEMO'
+        elif r['warnings']:r['status']='NEEDS_REVIEW'
+        return r
     def analysis_done(self,result):
         self.meta.pop('reviewed_at',None);self.result=result;self.persist();self.refresh();self.queue_on_scored()
-    def persist(self):
-        rescore_result(self.result)
-        self.meta['processed_at']=utc()
-        folder,payload=self.store.save(self.result,self.meta,self.before_image,self.after_image,draw_markers(self.after_image,markers(self.result,'after')),self.round_id,expected_revision=self.expected_revision)
-        self.result=payload;self.expected_revision=payload['revision']
-        if not self.meta.get('demo'):
-            row={'code':self.meta['shooter_code'],'name':self.meta['shooter'],'unit':self.meta['unit']}
+    def store_round(self,result,meta,before,after,round_id,expected_revision=None):
+        """Tính lại điểm theo bản đồ, lưu một phiên bản loạt và thêm người bắn mới vào danh sách."""
+        rescore_result(result)
+        meta['processed_at']=utc()
+        folder,payload=self.store.save(result,meta,before,after,draw_markers(after,markers(result,'after')),round_id,expected_revision=expected_revision)
+        if not meta.get('demo'):
+            row={'code':meta['shooter_code'],'name':meta['shooter'],'unit':meta['unit']}
             if not any(r['code']==row['code'] for r in self.store.list_shooters()):self.store.save_shooters([row]);self.refresh_roster()
+        return folder,payload
+    def persist(self):
+        folder,payload=self.store_round(self.result,self.meta,self.before_image,self.after_image,self.round_id,self.expected_revision)
+        self.result=payload;self.expected_revision=payload['revision']
         self.saved=True;self.status.set('Đã tự lưu ảnh và kết quả: '+str(folder))
+        if not self.meta.get('demo'):self.lane_changed()
         if self.auto_sync.get() and self.password.get():self.sync()
     def refresh(self):
         if not self.result:return
@@ -301,12 +350,18 @@ class App(ShooterQueue,Management,tk.Tk):
             if h.get('issues'):label+=' • '+'; '.join(h['issues'])
             self.tree.insert('','end',iid=str(i),values=(numbers[i],'Có' if h['selected'] else 'Bỏ',h['score'] if h['selected'] else 0,'Thủ công' if h.get('source')=='manual' else f"{h.get('confidence',0):.0%}",label))
         self.refresh_images()
+        if self.view_mode=='current':self.summary.set(self.result_summary())
+        self.announce_refresh()
+        self.refresh_history_safely()
+        if self.inspector and self.inspector.winfo_exists():self.inspector.update_data()
+    def result_summary(self):
+        holes=self.result['detections']
         count=sum(h['selected'] for h in holes);total=sum(h['score'] for h in holes if h['selected'])
         label={'AUTO':'Tự động','NEEDS_REVIEW':'Cần kiểm tra','REVIEWED':'Đã kiểm tra','DEMO':'Thử nghiệm ảnh mẫu'}[self.result['status']]
         inside=sum(bool(h['selected'] and h['score']>0) for h in holes)
-        self.summary.set(f'{label} • {count} lỗ được giữ, {inside} trong vùng điểm • Tổng {total} điểm • '+(' | '.join(self.result['warnings'][:2])+(' …' if len(self.result['warnings'])>2 else '') if self.result['warnings'] else 'Đã lưu.'))
-        self.refresh_history_safely()
-        if self.inspector and self.inspector.winfo_exists():self.inspector.update_data()
+        warnings=self.result['warnings']
+        tail=(' | '.join(warnings[:2])+(' …' if len(warnings)>2 else '')) if warnings else 'Đã lưu.'
+        return f'{label} • {shots_text(self.result)} → Tổng {total} điểm / {count} phát ({inside} trong vùng điểm) • '+tail
     def open_inspection(self):
         return self.open_image('after' if self.after_image is not None else 'before')
     def image_items(self,kind):
@@ -321,7 +376,7 @@ class App(ShooterQueue,Management,tk.Tk):
     def refresh_images(self):
         for i,kind in enumerate(('before','after')):
             im=getattr(self,kind+'_image')
-            if im is not None:self.show(self.views[i],draw_markers(im,self.image_items(kind),self.image_selected(kind)))
+            if im is not None and self.view_mode=='current':self.show(self.views[i],draw_markers(im,self.image_items(kind),self.image_selected(kind)))
             window=self.zoom_windows.get(kind)
             if window and window.winfo_exists():window.render()
     def selection_changed(self):
@@ -411,18 +466,18 @@ class App(ShooterQueue,Management,tk.Tk):
         for e in self.identity_entries:e.configure(state='normal')
         self.tree.delete(*self.tree.get_children())
         for v in self.views:v.source_image=None;v.configure(image='',text='Chưa có ảnh')
-        self.refresh_original_buttons()
+        self.view_mode='current';self.lane_review_form(None);self.refresh_original_buttons()
     def reset(self,new_shooter=False):
         if not self.may_replace_round():return False
-        try:series=int(self.vars['series'].get())+1
-        except ValueError:series=1
-        self.clear_round();self.vars['series'].set('1' if new_shooter else str(series));self.vars['shooting_date'].set(datetime.now(LOCAL_TZ).date().isoformat());self.vars['notes'].set('')
+        self.clear_round();self.vars['lane'].set(str(self.station_lane));self.vars['shooting_date'].set(datetime.now(LOCAL_TZ).date().isoformat());self.vars['notes'].set('')
+        self.lane_changed();self.vars['series'].set(str(self.lane_next_series()))  # loạt = thứ tự loạt tại bệ
         if new_shooter:
             for key in ('shooter_code','shooter','unit','expected'):self.vars[key].set('')
-        self.summary.set('Chọn người bắn và chụp ảnh trước.');self.queue_update_header();self.status.set('Loạt mới. Chọn người bắn từ danh sách hoặc nhập thông tin.');return True
+        self.summary.set('Chọn người bắn và chụp ảnh trước.');self.queue_update_header();self.render_view(force=True);self.status.set('Loạt mới. Chọn người bắn từ danh sách hoặc nhập thông tin.');return True
     def close(self):
         if self.busy:messagebox.showinfo('Đang xử lý','Đợi xử lý hoặc gửi dữ liệu xong rồi đóng.');return
         if self.cap:self.cap.release()
+        self.speaker.stop()
         self.destroy()
 
 if __name__=='__main__':App().mainloop()
